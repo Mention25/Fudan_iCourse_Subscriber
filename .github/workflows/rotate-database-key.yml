@@ -1,0 +1,267 @@
+# Upload this file to .github/workflows/rotate-database-key.yml on main.
+# OLD_UISPSW = password used by the existing encrypted data.
+# UISPSW = current UIS password. Do not put passwords in this file.
+name: Rotate database encryption key
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: rotate-database-encryption-key
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check credentials are configured
+        env:
+          STUID: ${{ secrets.STUID }}
+          OLD_UISPSW: ${{ secrets.OLD_UISPSW }}
+          UISPSW: ${{ secrets.UISPSW }}
+        run: |
+          if [ -z "$STUID" ] || [ -z "$OLD_UISPSW" ] || [ -z "$UISPSW" ]; then
+            echo "::error::Set STUID, OLD_UISPSW and UISPSW repository Secrets."
+            exit 1
+          fi
+          if [ "$OLD_UISPSW" = "$UISPSW" ]; then
+            echo "::error::Old and new passwords are identical."
+            exit 1
+          fi
+
+      - name: Require other runs to be stopped
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for status in in_progress queued waiting pending requested; do
+            ids=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs"               -f status="$status" -F per_page=100 --paginate --jq '.workflow_runs[].id')
+            while IFS= read -r id; do
+              if [ -n "$id" ] && [ "$id" != "$GITHUB_RUN_ID" ]; then
+                echo "::error::Another run is active. Pause iCourse Check and wait for other runs to finish."
+                exit 1
+              fi
+            done <<< "$ids"
+          done
+
+      - name: Get the reviewed encryption implementation
+        uses: actions/checkout@v4
+        with:
+          ref: dd64b8c6d562c1991ff4e1dbe2fe270326e0c9dd
+          path: migration-code
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: src/data/crypto_box.py
+
+      - name: Get the existing encrypted data
+        uses: actions/checkout@v4
+        with:
+          ref: data
+          path: encrypted-data
+          fetch-depth: 1
+
+      - name: Back up the original data branch
+        working-directory: encrypted-data
+        run: |
+          set -euo pipefail
+          before=$(git rev-parse HEAD)
+          backup="backup/data-before-password-change-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          git push origin "$before:refs/heads/$backup"
+          echo "BEFORE_SHA=$before" >> "$GITHUB_ENV"
+          echo "BACKUP_BRANCH=$backup" >> "$GITHUB_ENV"
+          echo "Encrypted backup branch: $backup" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install encryption dependency
+        run: python -m pip install --disable-pip-version-check pycryptodome==3.23.0
+
+      - name: Re-encrypt and verify all data
+        env:
+          STUID: ${{ secrets.STUID }}
+          OLD_UISPSW: ${{ secrets.OLD_UISPSW }}
+          UISPSW: ${{ secrets.UISPSW }}
+        run: |
+          python - <<'PY'
+          import copy
+          import gzip
+          import hashlib
+          import importlib.util
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import sqlite3
+          import sys
+          
+          
+          class MigrationError(Exception):
+              pass
+          
+          
+          def require(condition, message):
+              if not condition:
+                  raise MigrationError(message)
+          
+          
+          def load_crypto():
+              path = Path('migration-code/src/data/crypto_box.py')
+              spec = importlib.util.spec_from_file_location('migration_crypto', path)
+              module = importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(module)
+              return module
+          
+          
+          def read_index(crypto, blob, key):
+              value = json.loads(crypto.decrypt(blob, key))
+              require(isinstance(value, dict), 'Invalid encrypted index.')
+              require(isinstance(value.get('shards'), list) and value['shards'],
+                      'Index does not contain a nonempty shard list.')
+              return value
+          
+          
+          def validate_shards(crypto, root, index, key):
+              names = []
+              payloads = []
+              for entry in index['shards']:
+                  require(isinstance(entry, dict), 'Invalid shard entry.')
+                  name = entry.get('name')
+                  require(isinstance(name, str) and re.fullmatch(
+                      r'[A-Za-z0-9][A-Za-z0-9._-]*\.db\.gz\.enc', name),
+                      'Unexpected shard filename.')
+                  require(name not in names, 'Duplicate shard entry.')
+                  names.append(name)
+                  path = root / 'shards' / name
+                  require(path.is_file() and not path.is_symlink(),
+                          'An indexed shard is missing or is a symbolic link.')
+                  encrypted = path.read_bytes()
+                  require(len(encrypted) == entry.get('size'), 'Shard size mismatch.')
+                  require(hashlib.sha256(encrypted).hexdigest() == entry.get('sha256'),
+                          'Shard checksum mismatch.')
+                  compressed = crypto.decrypt(encrypted, key)
+                  raw = gzip.decompress(compressed)
+                  require(raw.startswith(b'SQLite format 3\x00'), 'Invalid SQLite shard.')
+                  db = sqlite3.connect(':memory:')
+                  try:
+                      db.deserialize(raw)
+                      require(db.execute('PRAGMA integrity_check').fetchall() == [('ok',)],
+                              'SQLite integrity check failed.')
+                  finally:
+                      # No plaintext database is written to disk.
+                      db.close()
+                  payloads.append(compressed)
+              actual = {str(p.relative_to(root)).replace('\\', '/')
+                        for p in root.rglob('*.enc')}
+              expected = {'icourse-index.enc'} | {'shards/' + name for name in names}
+              require(actual == expected, 'Unexpected encrypted files; no files were changed.')
+              return payloads
+          
+          
+          def rotate(root):
+              crypto = load_crypto()
+              stuid = os.environ.get('STUID', '')
+              old = os.environ.get('OLD_UISPSW', '')
+              new = os.environ.get('UISPSW', '')
+              require(stuid and old and new, 'STUID, OLD_UISPSW and UISPSW must be set.')
+              require(old != new, 'Old and new passwords are identical; check the Secrets.')
+              require(root.is_dir() and not root.is_symlink(), 'Invalid data directory.')
+              index_path = root / 'icourse-index.enc'
+              require(index_path.is_file() and not index_path.is_symlink(),
+                      'Encrypted sharded index is missing.')
+              old_key = crypto.derive_new_password(stuid, old)
+              new_key = crypto.derive_new_password(stuid, new)
+              index_blob = index_path.read_bytes()
+          
+              # A second run after successful migration must not encrypt again with an
+              # unrelated key, or fall back to creating an empty database.
+              try:
+                  already = read_index(crypto, index_blob, new_key)
+              except (ValueError, UnicodeError, TypeError, MigrationError):
+                  already = None
+              if already is not None:
+                  validate_shards(crypto, root, already, new_key)
+                  print('Already encrypted with the current UISPSW; all shards verified.')
+                  return
+          
+              try:
+                  original = read_index(crypto, index_blob, old_key)
+              except (ValueError, UnicodeError, TypeError, MigrationError):
+                  raise MigrationError('OLD_UISPSW could not decrypt the index. '
+                                       'Use the exact password from the last working database.') from None
+              payloads = validate_shards(crypto, root, original, old_key)
+              updated = copy.deepcopy(original)
+              outputs = []
+              for entry, compressed in zip(updated['shards'], payloads, strict=True):
+                  blob = crypto.encrypt(compressed, new_key, deterministic=True)
+                  require(crypto.decrypt(blob, new_key) == compressed,
+                          'New-key round-trip verification failed.')
+                  entry['sha256'] = hashlib.sha256(blob).hexdigest()
+                  entry['size'] = len(blob)
+                  outputs.append((root / 'shards' / entry['name'], blob))
+          
+              # The manifest differs only in the ciphertext hashes and sizes.
+              restored = copy.deepcopy(updated)
+              for before, after in zip(original['shards'], restored['shards'], strict=True):
+                  after['sha256'], after['size'] = before['sha256'], before['size']
+              require(restored == original, 'Unexpected index metadata change.')
+              manifest = json.dumps(updated, ensure_ascii=False, separators=(',', ':'),
+                                    sort_keys=True).encode('utf-8')
+              new_index_blob = crypto.encrypt(manifest, new_key, deterministic=True)
+              require(read_index(crypto, new_index_blob, new_key) == updated,
+                      'New index verification failed.')
+          
+              # All source files and all new ciphertexts have been verified before writes.
+              for path, blob in outputs:
+                  path.write_bytes(blob)
+              index_path.write_bytes(new_index_blob)
+              roundtrip = read_index(crypto, index_path.read_bytes(), new_key)
+              require(validate_shards(crypto, root, roundtrip, new_key) == payloads,
+                      'Final on-disk verification failed.')
+              print(f'Verified {len(payloads)} shards: plaintext bytes are unchanged.')
+          
+          
+          if __name__ == '__main__':
+              try:
+                  rotate(Path('encrypted-data/data'))
+              except MigrationError as error:
+                  print('::error::' + str(error) + ' Data was not pushed.')
+                  sys.exit(1)
+              except Exception:
+                  # Do not print exceptions that could include decrypted content.
+                  print('::error::Migration verification failed; data was not pushed. '
+                        'Confirm the old password, unchanged STUID, and backup branch. '
+                        'Do not delete or reset the data branch.')
+                  sys.exit(1)
+          PY
+
+      - name: Commit verified encrypted files
+        working-directory: encrypted-data
+        run: |
+          set -euo pipefail
+          remote_sha=$(git ls-remote --exit-code origin refs/heads/data | cut -f1)
+          if [ "$remote_sha" != "$BEFORE_SHA" ]; then
+            echo "::error::The data branch changed during migration. Nothing was pushed. Re-run after other runs finish."
+            exit 1
+          fi
+          git add -- data/icourse-index.enc data/shards
+          if git diff --cached --quiet; then
+            echo "Already migrated: current-key decryption and all shards were verified." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'chore: rotate database encryption key; preserve all data'
+          test "$(git rev-parse HEAD^)" = "$BEFORE_SHA"
+          # Exact-ref lease: refuse any concurrent remote change, including a
+          # force-push by another workflow. This commit is a child of BEFORE_SHA.
+          git push --force-with-lease="refs/heads/data:$BEFORE_SHA" origin HEAD:refs/heads/data
+          echo "Migration completed. All shard plaintext bytes were preserved." >> "$GITHUB_STEP_SUMMARY"
+          echo "Backup retained at $BACKUP_BRANCH. No course processing or email was run." >> "$GITHUB_STEP_SUMMARY"
+          echo "Delete OLD_UISPSW, re-enable iCourse Check, and run it once to verify login." >> "$GITHUB_STEP_SUMMARY"
